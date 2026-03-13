@@ -1,0 +1,1118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Survey Response Formatter</title>
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; padding: 0; background: #f5f7fa; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; }
+    @keyframes sweep { from { width: 15%; margin-left: 0; } to { width: 15%; margin-left: 85%; } }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+    @media print { .no-print { display: none !important; } body, div { background: white !important; } }
+
+    /* API key modal overlay */
+    .key-overlay {
+      position: fixed; inset: 0; background: rgba(10,20,40,0.55);
+      display: flex; align-items: center; justify-content: center; z-index: 9999;
+      animation: fadeIn 0.18s ease;
+    }
+    .key-modal {
+      background: white; border-radius: 12px; padding: 36px 40px; max-width: 480px; width: 90%;
+      box-shadow: 0 8px 40px rgba(0,0,0,0.22);
+    }
+    .key-modal h2 { margin: 0 0 10px; color: #1a3a5c; font-size: 20px; }
+    .key-modal p  { margin: 0 0 18px; color: #555; font-size: 14px; line-height: 1.7; }
+    .key-modal input[type=password] {
+      width: 100%; padding: 10px 14px; font-size: 14px; border-radius: 6px;
+      border: 1.5px solid #c8d8e8; outline: none; margin-bottom: 8px;
+      font-family: monospace; letter-spacing: 0.05em;
+    }
+    .key-modal input[type=password]:focus { border-color: #1a3a5c; }
+    .key-modal .note { font-size: 12px; color: #888; margin-bottom: 20px; line-height: 1.6; }
+    .key-modal .row { display: flex; gap: 10px; }
+    .key-modal .btn-primary { flex: 1; background: #1a3a5c; color: white; border: none; border-radius: 6px; padding: 11px 0; font-size: 14px; font-weight: bold; cursor: pointer; }
+    .key-modal .btn-primary:hover { background: #243f5c; }
+    .key-modal .btn-cancel { background: white; color: #666; border: 1px solid #c8d8e8; border-radius: 6px; padding: 11px 18px; font-size: 14px; cursor: pointer; }
+    .key-modal .btn-cancel:hover { background: #f0f4f8; }
+    .key-modal .err { color: #c0392b; font-size: 13px; margin-bottom: 10px; }
+
+    /* Key status pill */
+    .key-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px;
+      border-radius: 20px; font-size: 12px; font-weight: bold; cursor: pointer;
+      border: 1px solid rgba(255,255,255,0.3); color: white;
+      transition: background 0.15s;
+    }
+    .key-pill:hover { background: rgba(255,255,255,0.15); }
+    .key-pill.set { background: rgba(45,138,78,0.35); }
+    .key-pill.unset { background: rgba(192,57,43,0.35); }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+(function () {
+"use strict";
+const { useState, useCallback, useEffect, useRef } = React;
+const h = React.createElement;
+
+// ── Colour palette ─────────────────────────────────────────────────────────────
+const C = { primary:"#1a3a5c", accent:"#e8641a", light:"#f0f4f8", border:"#c8d8e8" };
+
+// ── Utilities ──────────────────────────────────────────────────────────────────
+const escapeHTML = s => String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#039;");
+const linkify    = t => t.replace(/(https?:\/\/[^\s]+)/g, u => `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
+
+function fuzzyScore(col, txt) {
+  const norm = s => s.toLowerCase().replace(/[_\-]/g," ").replace(/[^a-z0-9\s]/g,"").trim();
+  const a = norm(col), b = norm(txt);
+  if (!a||!b) return 0; if (a===b) return 1; if (b.includes(a)||a.includes(b)) return 0.85;
+  const wa = new Set(a.split(/\s+/).filter(w=>w.length>2));
+  const wb = new Set(b.split(/\s+/).filter(w=>w.length>2));
+  if (!wa.size||!wb.size) return 0;
+  const shared = [...wa].filter(w=>wb.has(w)).length;
+  return shared / new Set([...wa,...wb]).size;
+}
+
+function groupIntoLines(rawItems, pageWidths) {
+  const byPage = {};
+  for (const item of rawItems) (byPage[item.pageIndex] = byPage[item.pageIndex]||[]).push(item);
+  const lines = [];
+  for (const [pi, items] of Object.entries(byPage)) {
+    const pageIndex = parseInt(pi);
+    const sorted = [...items].sort((a,b)=>a.y-b.y||a.x-b.x);
+    let cur = null;
+    for (const item of sorted) {
+      if (!item.str.trim()) continue;
+      if (!cur || Math.abs(item.y-cur.baseY)>8) {
+        cur = { pageIndex, baseY:item.y, x:item.x, endX:item.x+(item.w||0), text:item.str };
+        lines.push(cur);
+      } else { cur.text += " "+item.str; cur.endX = Math.max(cur.endX, item.x+(item.w||0)); }
+    }
+  }
+  return lines
+    .map(l=>({...l, text:l.text.replace(/\s+/g," ").trim(), lineWidth:Math.max(0,l.endX-l.x), pageWidth:pageWidths[l.pageIndex]||800, pageHeight:0}))
+    .filter(l=>l.text.length>2);
+}
+
+// ── API key modal ──────────────────────────────────────────────────────────────
+function ApiKeyModal({ onSave, onCancel }) {
+  const [val, setVal]   = useState("");
+  const [err, setErr]   = useState("");
+  const inputRef = useRef(null);
+  useEffect(() => { if (inputRef.current) inputRef.current.focus(); }, []);
+
+  const save = () => {
+    const k = val.trim();
+    if (!k.startsWith("sk-ant-")) { setErr("That doesn't look like an Anthropic key (should start with sk-ant-…)"); return; }
+    onSave(k);
+  };
+
+  return h("div", { className:"key-overlay", onClick: e=>{ if(e.target===e.currentTarget) onCancel(); } },
+    h("div", { className:"key-modal" },
+      h("h2", null, "🔑 Enter your Anthropic API key"),
+      h("p", null,
+        "The AI analysis features use the Anthropic API. Your key is stored ",
+        h("strong", null, "in memory only"), " — it is never saved to disk, never sent anywhere except directly to ",
+        h("code", null, "api.anthropic.com"), ", and is forgotten the moment you close or refresh this page."
+      ),
+      err && h("div", { className:"err" }, err),
+      h("input", {
+        ref: inputRef,
+        type: "password",
+        placeholder: "sk-ant-api03-…",
+        value: val,
+        onChange: e=>{ setErr(""); setVal(e.target.value); },
+        onKeyDown: e=>{ if(e.key==="Enter") save(); if(e.key==="Escape") onCancel(); }
+      }),
+      h("div", { className:"note" },
+        "You can get a key at ", h("a", { href:"https://console.anthropic.com", target:"_blank" }, "console.anthropic.com"),
+        ". Standard API usage charges apply to your account."
+      ),
+      h("div", { className:"row" },
+        h("button", { className:"btn-primary", onClick:save }, "Save for this session"),
+        h("button", { className:"btn-cancel", onClick:onCancel }, "Cancel")
+      )
+    )
+  );
+}
+
+// ── Shared UI components ───────────────────────────────────────────────────────
+function ProgressBar({ phase, percent }) {
+  return h("div", { style:{background:"white",borderRadius:10,padding:40,border:`1px solid ${C.border}`,textAlign:"center"} },
+    h("div", { style:{fontSize:38,marginBottom:14} }, "⏳"),
+    h("div", { style:{color:C.primary,fontWeight:"bold",fontSize:16,marginBottom:6,fontFamily:"Georgia,serif"} }, phase),
+    h("div", { style:{color:"#888",fontSize:13,marginBottom:22} }, Math.round(percent)+"%"),
+    h("div", { style:{background:C.light,borderRadius:999,height:12,overflow:"hidden",border:`1px solid ${C.border}`,maxWidth:480,margin:"0 auto"} },
+      h("div", { style:{height:"100%",borderRadius:999,background:`linear-gradient(90deg,${C.primary},${C.accent})`,width:`${percent}%`,transition:"width 0.25s ease"} })
+    )
+  );
+}
+
+function InlineProgress({ label, percent }) {
+  return h("div", { style:{background:"white",borderRadius:8,padding:"11px 18px",border:`1px solid ${C.border}`,marginBottom:16,display:"flex",alignItems:"center",gap:14} },
+    h("span", { style:{fontSize:13,color:C.primary,fontWeight:"bold",whiteSpace:"nowrap"} }, label),
+    h("div", { style:{flex:1,background:C.light,borderRadius:999,height:8,overflow:"hidden",border:`1px solid ${C.border}`} },
+      h("div", { style:{height:"100%",borderRadius:999,background:`linear-gradient(90deg,${C.primary},${C.accent})`,width:`${percent}%`,transition:"width 0.15s ease"} })
+    ),
+    h("span", { style:{fontSize:12,color:"#888",whiteSpace:"nowrap",minWidth:32,textAlign:"right"} }, Math.round(percent)+"%")
+  );
+}
+
+// ── Response card views ────────────────────────────────────────────────────────
+function QuestionCard({ question, answer, hideEmpty }) {
+  const isEmpty = answer===null||answer===undefined||String(answer).trim()==="";
+  if (hideEmpty && isEmpty) return null;
+  function renderValue(v) {
+    if (v===null||v===undefined) return "";
+    if (typeof v==="object") return JSON.stringify(v);
+    const s = String(v).trim();
+    if (/^https?:\/\/\S+/i.test(s))
+      return h("a", { href:s, target:"_blank", rel:"noopener noreferrer", style:{color:"#1a73e8",textDecoration:"underline",wordBreak:"break-word"} }, s);
+    return s;
+  }
+  return h("div", { style:{border:`1px solid ${C.border}`,borderRadius:4,marginBottom:12,overflow:"hidden",fontFamily:"Georgia,serif"} },
+    h("div", { style:{background:C.primary,color:"white",padding:"8px 14px",fontSize:13,fontWeight:"bold"} }, question),
+    h("div", { style:{padding:"10px 14px",minHeight:36,background:"white",fontSize:13,color:isEmpty?"#aaa":"#222",fontStyle:isEmpty?"italic":"normal",lineHeight:1.6,wordBreak:"break-word"} },
+      isEmpty ? "(No response)" : renderValue(answer)
+    )
+  );
+}
+
+function ResponseCard({ row, index, visibleColumns, hideEmpty }) {
+  return h("div", { style:{border:`2px solid ${C.primary}`,borderRadius:6,marginBottom:28,background:C.light,overflow:"hidden",boxShadow:"0 2px 8px rgba(0,0,0,0.07)"} },
+    h("div", { style:{background:C.primary,color:"white",padding:"10px 16px",display:"flex",alignItems:"center",gap:12} },
+      h("span", { style:{background:C.accent,borderRadius:"50%",width:28,height:28,display:"inline-flex",alignItems:"center",justifyContent:"center",fontWeight:"bold",fontSize:14,flexShrink:0} }, index+1),
+      h("span", { style:{fontFamily:"Georgia,serif",fontSize:15,fontWeight:"bold"} }, `Response #${index+1}`),
+      h("span", { style:{marginLeft:"auto",fontSize:11,opacity:0.7,fontFamily:"monospace"} }, "PII REMOVED")
+    ),
+    h("div", { style:{padding:"14px 16px"} },
+      visibleColumns.map(col => h(QuestionCard, { key:col, question:col, answer:row[col], hideEmpty }))
+    )
+  );
+}
+
+// ── Template views ─────────────────────────────────────────────────────────────
+function TemplatePage({ pageImg, pageIdx, pageMappings, row, hideEmpty, isFirst }) {
+  return h("div", { style:{position:"relative",lineHeight:0,borderTop:isFirst?"none":`2px dashed ${C.border}`} },
+    h("img", { src:pageImg.dataUrl, alt:`Template page ${pageIdx+1}`, style:{width:"100%",display:"block"} }),
+    pageMappings.map(({ col, x, y, lineWidth, pageWidth }) => {
+      const answer = row[col];
+      const isEmpty = !answer || String(answer).trim()==="";
+      if (hideEmpty && isEmpty) return null;
+      const isNarrow = lineWidth/pageWidth < 0.5;
+      const leftPct = isNarrow ? ((x+lineWidth+8)/pageImg.width)*100 : (x/pageImg.width)*100;
+      const topPct  = isNarrow ? ((y-14)/pageImg.height)*100 : ((y+6)/pageImg.height)*100;
+      return h("div", { key:col, title:col, style:{position:"absolute",left:`${leftPct}%`,top:`${topPct}%`,maxWidth:isNarrow?`${Math.max(10,((pageImg.width-x-lineWidth-12)/pageImg.width)*100)}%`:"65%",background:"rgba(26,58,92,0.91)",color:"white",padding:"2px 7px",borderRadius:3,fontSize:11,fontFamily:"Georgia,serif",lineHeight:1.4,wordBreak:"break-word",boxShadow:"0 1px 5px rgba(0,0,0,0.3)",border:"1px solid rgba(232,100,26,0.55)",zIndex:10,pointerEvents:"none"} },
+        isEmpty ? h("em", { style:{opacity:0.65} }, "(No response)") : String(answer).trim()
+      );
+    })
+  );
+}
+
+function TemplateResponseCard({ row, index, visibleColumns, columnMapping, templatePageImages, hideEmpty }) {
+  const unmapped = visibleColumns.filter(col => !columnMapping[col]);
+  return h("div", { style:{border:`2px solid ${C.primary}`,borderRadius:6,marginBottom:28,overflow:"hidden",boxShadow:"0 2px 8px rgba(0,0,0,0.07)"} },
+    h("div", { style:{background:C.primary,color:"white",padding:"10px 16px",display:"flex",alignItems:"center",gap:12} },
+      h("span", { style:{background:C.accent,borderRadius:"50%",width:28,height:28,display:"inline-flex",alignItems:"center",justifyContent:"center",fontWeight:"bold",fontSize:14,flexShrink:0} }, index+1),
+      h("span", { style:{fontFamily:"Georgia,serif",fontSize:15,fontWeight:"bold"} }, `Response #${index+1}`),
+      h("span", { style:{marginLeft:"auto",fontSize:11,opacity:0.7,fontFamily:"monospace"} }, "PII REMOVED · TEMPLATE VIEW")
+    ),
+    templatePageImages.map((pageImg, pageIdx) => {
+      const pageMappings = visibleColumns
+        .filter(col => columnMapping[col] && columnMapping[col].pageIndex===pageIdx)
+        .map(col => ({ col, ...columnMapping[col] }));
+      return h(TemplatePage, { key:pageIdx, pageImg, pageIdx, pageMappings, row, hideEmpty, isFirst:pageIdx===0 });
+    }),
+    unmapped.length > 0 && h("div", { style:{background:C.light,padding:"14px 16px",borderTop:`1px solid ${C.border}`} },
+      h("div", { style:{fontSize:12,color:"#888",marginBottom:10,fontStyle:"italic"} }, `Fields not matched to template (${unmapped.length}):`),
+      unmapped.map(col => h(QuestionCard, { key:col, question:col, answer:row[col], hideEmpty }))
+    )
+  );
+}
+
+function TemplateMappingReview({ visibleColumns, pdfLines, columnMapping, setColumnMapping, templatePageImages, onContinue, onBack, onReset }) {
+  const mappedCount = visibleColumns.filter(c => columnMapping[c]).length;
+  const setMapping = (col, lineText) => {
+    if (lineText==="__none__") { setColumnMapping(p=>{ const n={...p}; delete n[col]; return n; }); return; }
+    const line = pdfLines.find(l=>l.text===lineText);
+    if (line) setColumnMapping(p=>({...p, [col]:{pageIndex:line.pageIndex,x:line.x,y:line.baseY,lineWidth:line.lineWidth,pageWidth:line.pageWidth,pageHeight:line.pageHeight,lineText:line.text,confidence:1}}));
+  };
+  const badge = conf => {
+    if (!conf) return { bg:"#f0f0f0", fg:"#888", label:"unmatched" };
+    if (conf>0.7) return { bg:"#d4edda", fg:"#1a6b2e", label:"High" };
+    if (conf>0.4) return { bg:"#fff3cd", fg:"#856404", label:"Medium" };
+    return { bg:"#fde8e4", fg:"#c0392b", label:"Low" };
+  };
+  return h("div", { style:{background:"white",borderRadius:10,padding:32,border:`1px solid ${C.border}`,boxShadow:"0 2px 8px rgba(0,0,0,0.06)"} },
+    h("div", { style:{display:"flex",alignItems:"flex-start",gap:14,marginBottom:20} },
+      h("div", { style:{fontSize:30} }, "📋"),
+      h("div", null,
+        h("h2", { style:{color:C.primary,fontFamily:"Georgia,serif",margin:"0 0 6px",fontSize:22} }, "Review Question Mapping"),
+        h("p", { style:{color:"#555",fontSize:14,lineHeight:1.7,margin:0} },
+          `${templatePageImages.length} page${templatePageImages.length!==1?"s":""} loaded · `,
+          h("strong",null,mappedCount), " of ", h("strong",null,visibleColumns.length), " columns automatically matched. Adjust below, then continue."
+        )
+      )
+    ),
+    h("div", { style:{maxHeight:400,overflowY:"auto",border:`1px solid ${C.border}`,borderRadius:8,marginBottom:20} },
+      h("table", { style:{width:"100%",borderCollapse:"collapse",fontSize:13} },
+        h("thead", null,
+          h("tr", { style:{background:C.primary,color:"white",position:"sticky",top:0,zIndex:1} },
+            h("th",{style:{padding:"10px 14px",textAlign:"left"}},"Survey column"),
+            h("th",{style:{padding:"10px 14px",textAlign:"left"}},"Matched PDF text"),
+            h("th",{style:{padding:"10px 8px",textAlign:"center",whiteSpace:"nowrap"}},"Page"),
+            h("th",{style:{padding:"10px 8px",textAlign:"center"}},"Match")
+          )
+        ),
+        h("tbody", null,
+          visibleColumns.map((col,i) => {
+            const m = columnMapping[col]; const b = badge(m&&m.confidence);
+            return h("tr", { key:col, style:{background:i%2===0?"white":C.light,borderBottom:`1px solid ${C.border}`} },
+              h("td",{style:{padding:"8px 14px",fontWeight:"bold",color:C.primary,maxWidth:180,wordBreak:"break-word"}},col),
+              h("td",{style:{padding:"8px 14px"}},
+                h("select",{value:(m&&m.lineText)||"__none__",onChange:e=>setMapping(col,e.target.value),style:{width:"100%",fontSize:12,padding:"4px 6px",borderRadius:4,border:`1px solid ${C.border}`,background:"white"}},
+                  h("option",{value:"__none__"},"— Not in template —"),
+                  pdfLines.map((line,li)=>h("option",{key:li,value:line.text},`[p${line.pageIndex+1}] ${line.text.length>55?line.text.slice(0,55)+"…":line.text}`))
+                )
+              ),
+              h("td",{style:{padding:"8px",textAlign:"center",color:m?"#333":"#aaa",fontSize:12}},m?`p.${m.pageIndex+1}`:"—"),
+              h("td",{style:{padding:"8px",textAlign:"center"}},
+                h("span",{style:{display:"inline-block",padding:"2px 8px",borderRadius:3,fontSize:11,fontWeight:"bold",background:b.bg,color:b.fg}},b.label)
+              )
+            );
+          })
+        )
+      )
+    ),
+    h("div", { style:{display:"flex",gap:12,alignItems:"center",flexWrap:"wrap"} },
+      h("button",{onClick:onContinue,style:{background:C.primary,color:"white",border:"none",borderRadius:6,padding:"10px 24px",cursor:"pointer",fontWeight:"bold",fontSize:14}},"Continue → View Responses"),
+      h("button",{onClick:onBack,style:{background:"white",color:"#666",border:`1px solid ${C.border}`,borderRadius:6,padding:"10px 18px",cursor:"pointer",fontSize:14}},"← Back"),
+      h("button",{onClick:onReset,style:{background:"white",color:"#888",border:`1px solid ${C.border}`,borderRadius:6,padding:"10px 18px",cursor:"pointer",fontSize:14}},"Upload different PDF"),
+      h("span",{style:{color:"#888",fontSize:13,marginLeft:"auto"}},`${mappedCount} matched · ${visibleColumns.length-mappedCount} unmatched`)
+    )
+  );
+}
+
+// ── Insights page ──────────────────────────────────────────────────────────────
+function InsightsPage({ columns, data, visibleColumns, piiFields, templatePageImages, columnMapping, pdfLines, apiKey, onNeedKey }) {
+  const [aiSections,  setAiSections]  = useState({});
+  const [loading,     setLoading]     = useState({});
+  const [ran,         setRan]         = useState({});
+
+  const hasResponses = data && data.length > 0;
+
+  // ── Flesch reading ease ──────────────────────────────────────────────────────
+  function countSyllables(word) {
+    word = word.toLowerCase().replace(/[^a-z]/g,"");
+    if (!word) return 0; if (word.length<=3) return 1;
+    word = word.replace(/(?:[^laeiouy]es|ed|[^laeiouy]e)$/, "").replace(/^y/,"");
+    const m = word.match(/[aeiouy]{1,2}/g); return m ? m.length : 1;
+  }
+  function fleschScore(text) {
+    const sentences = text.split(/[.!?]+/).filter(s=>s.trim().length>3);
+    const words = text.match(/\b\w+\b/g)||[];
+    if (!words.length||!sentences.length) return null;
+    const syllables = words.reduce((n,w)=>n+countSyllables(w),0);
+    const asl = words.length/sentences.length;
+    const asw = syllables/words.length;
+    const score = 206.835-(1.015*asl)-(84.6*asw);
+    return Math.max(0,Math.min(100,Math.round(score)));
+  }
+  function fleschLabel(s) {
+    if (s===null) return { label:"N/A", color:"#888", age:"—" };
+    if (s>=90) return { label:"Very Easy",       color:"#2d8a4e", age:"Age 11 or under" };
+    if (s>=80) return { label:"Easy",             color:"#2d8a4e", age:"Age 11–12" };
+    if (s>=70) return { label:"Fairly Easy",      color:"#5a9e6f", age:"Age 13" };
+    if (s>=60) return { label:"Standard",         color:"#e8a020", age:"Age 13–15" };
+    if (s>=50) return { label:"Fairly Difficult", color:"#e07020", age:"Age 15–17" };
+    if (s>=30) return { label:"Difficult",        color:"#c0392b", age:"Age 17+" };
+    return       { label:"Very Difficult",        color:"#8b0000", age:"University level" };
+  }
+
+  const qFlesch = fleschScore(visibleColumns.join(". "));
+  const qLabel  = fleschLabel(qFlesch);
+
+  let respFleschScore = null;
+  if (hasResponses) {
+    const freeTextCols = visibleColumns.filter(col => {
+      const vals = data.map(r=>String(r[col]||"").trim()).filter(Boolean);
+      return vals.filter(v=>v.length>30).length > data.length*0.15;
+    });
+    if (freeTextCols.length) {
+      const respText = data.flatMap(r=>freeTextCols.map(col=>String(r[col]||""))).join(" ");
+      respFleschScore = fleschScore(respText);
+    }
+  }
+  const rLabel = fleschLabel(respFleschScore);
+
+  // ── Completion stats ─────────────────────────────────────────────────────────
+  const completionStats = visibleColumns.map(col => {
+    const total    = hasResponses ? data.length : 0;
+    const answered = hasResponses ? data.filter(r=>r[col]!==null&&r[col]!==undefined&&String(r[col]).trim()!=="").length : 0;
+    return { col, total, answered, rate: total ? Math.round((answered/total)*100) : null };
+  });
+
+  // ── Quant / qual classification ───────────────────────────────────────────────
+  function classifyCol(col) {
+    if (!hasResponses) return "unknown";
+    const vals = data.map(r=>String(r[col]||"").trim()).filter(Boolean);
+    if (!vals.length) return "unknown";
+    const numericCount = vals.filter(v=>/^[\d.]+$/.test(v)).length;
+    const shortCount   = vals.filter(v=>v.length<=20).length;
+    const distinctRatio = [...new Set(vals)].length/vals.length;
+    if (numericCount/vals.length>0.7) return "quantitative";
+    if (shortCount/vals.length>0.7 && distinctRatio<0.3) return "quantitative";
+    return "qualitative";
+  }
+  const classifications = visibleColumns.map(col=>({ col, type:classifyCol(col) }));
+  const quantCount   = classifications.filter(c=>c.type==="quantitative").length;
+  const qualCount    = classifications.filter(c=>c.type==="qualitative").length;
+  const unknownCount = classifications.filter(c=>c.type==="unknown").length;
+
+  // ── Completion time estimate ──────────────────────────────────────────────────
+  const totalWords = visibleColumns.reduce((n,col)=>n+(col.match(/\b\w+\b/g)||[]).length, 0);
+  const readMins   = totalWords/200;
+  const answerMins = visibleColumns.reduce((n,col)=>n+(classifyCol(col)==="qualitative"?1.5:0.3), 0);
+  const totalMins  = Math.round(readMins+answerMins);
+
+  // ── Anomaly / campaign detection ─────────────────────────────────────────────
+  function stringSimilarity(a,b) {
+    if (a===b) return 1;
+    const la=a.length, lb=b.length;
+    if (!la||!lb) return 0;
+    const shorter=Math.min(la,lb), longer=Math.max(la,lb);
+    let matches=0; for(let i=0;i<shorter;i++) if(a[i]===b[i]) matches++;
+    return matches/longer;
+  }
+  function detectAnomalies() {
+    if (!hasResponses||data.length<5) return [];
+    const anomalies = [];
+    const strs = data.map((r,i)=>({ i, txt:visibleColumns.map(c=>String(r[c]||"")).join("|") }));
+    let dupPairs=0;
+    for (let a=0;a<strs.length;a++)
+      for (let b=a+1;b<strs.length;b++)
+        if (strs[a].txt.length>20 && strs[a].txt===strs[b].txt) dupPairs++;
+    if (dupPairs>0) anomalies.push({ level:"high", msg:`${dupPairs} pair${dupPairs>1?"s":""} of completely identical responses detected — possible campaign or copy-paste submissions.` });
+    let runLen=1, maxRun=1;
+    for (let i=1;i<strs.length;i++) {
+      if (stringSimilarity(strs[i].txt,strs[i-1].txt)>0.85) { runLen++; maxRun=Math.max(maxRun,runLen); } else runLen=1;
+    }
+    if (maxRun>=3) anomalies.push({ level:"medium", msg:`A run of ${maxRun} consecutive very similar responses was found — may indicate a coordinated response campaign.` });
+    return anomalies;
+  }
+  const anomalies = detectAnomalies();
+
+  // ── Profanity / PII / safeguarding ──────────────────────────────────────────
+  const profanityWords    = ["fuck","shit","cunt","bastard","asshole","bitch","dick","prick","twat","wanker","bollocks"];
+  const piiPatterns       = [
+    { name:"email",      re:/\b[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}\b/ },
+    { name:"phone",      re:/\b(?:07\d{9}|\+44\s?\d{10,}|\d{5}\s?\d{6})\b/ },
+    { name:"postcode",   re:/\b[A-Z]{1,2}\d{1,2}[A-Z]?\s?\d[A-Z]{2}\b/i },
+    { name:"NHS number", re:/\b\d{3}\s?\d{3}\s?\d{4}\b/ },
+  ];
+  const safeguardingTerms = ["suicid","self-harm","self harm","abuse","harass","assault","threaten","unsafe","danger","hurt myself","hurt themselves","risk to"];
+  const flaggedResponses  = [];
+  if (hasResponses) {
+    data.forEach((row,i) => {
+      const txt = visibleColumns.map(c=>String(row[c]||"")).join(" ").toLowerCase();
+      const found = { profanity:[], pii:[], safeguarding:[] };
+      profanityWords.forEach(w=>{ if(txt.includes(w)) found.profanity.push(w); });
+      piiPatterns.forEach(p=>{ if(p.re.test(txt)) found.pii.push(p.name); });
+      safeguardingTerms.forEach(t=>{ if(txt.includes(t)) found.safeguarding.push(t); });
+      if (found.profanity.length||found.pii.length||found.safeguarding.length)
+        flaggedResponses.push({ index:i+1, found });
+    });
+  }
+
+  // ── Spelling accuracy heuristic ───────────────────────────────────────────────
+  function estimateSpellingAccuracy(text) {
+    const words = text.match(/\b[a-zA-Z]{3,}\b/g)||[];
+    if (!words.length) return null;
+    const suspicious = words.filter(w=>{
+      w=w.toLowerCase();
+      if(/(.)\1{2,}/.test(w)) return true;
+      if(/[^aeiou]{5,}/.test(w)) return true;
+      if(w.length>3 && !/[aeiou]/.test(w)) return true;
+      return false;
+    });
+    return Math.round(100-(suspicious.length/words.length)*100);
+  }
+  const spellingStats = [];
+  if (hasResponses) {
+    visibleColumns.forEach(col=>{
+      const vals = data.map(r=>String(r[col]||"").trim()).filter(v=>v.length>10);
+      if (vals.length < Math.max(1,data.length*0.1)) return;
+      const acc = estimateSpellingAccuracy(vals.join(" "));
+      if (acc!==null) spellingStats.push({ col, acc, samples:vals.length });
+    });
+    spellingStats.sort((a,b)=>a.acc-b.acc);
+  }
+
+  // ── AI runner ────────────────────────────────────────────────────────────────
+  async function runAI(key, prompt, system) {
+    // If no key held yet, ask for it first then retry
+    let resolvedKey = apiKey;
+    if (!resolvedKey) {
+      onNeedKey(() => runAI(key, prompt, system));
+      return;
+    }
+    setLoading(p=>({...p,[key]:true}));
+    setRan(p=>({...p,[key]:true}));
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: {
+          "Content-Type":      "application/json",
+          "x-api-key":         resolvedKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model:      "claude-sonnet-4-20250514",
+          max_tokens: 1000,
+          system:     system || "You are a professional questionnaire design consultant. Respond concisely in plain text, using bullet points (•) where listing multiple points. No markdown headers. No preamble.",
+          messages:   [{ role:"user", content:prompt }],
+        }),
+      });
+      if (res.status===401) {
+        setAiSections(p=>({...p,[key]:"⚠️ Invalid API key — please click the key icon in the header to re-enter your key."}));
+        setLoading(p=>({...p,[key]:false}));
+        return;
+      }
+      const d = await res.json();
+      const txt = d.content?.map(b=>b.type==="text"?b.text:"").join("") || "No response received.";
+      setAiSections(p=>({...p,[key]:txt}));
+    } catch(err) {
+      setAiSections(p=>({...p,[key]:"⚠️ Request failed — check your network connection and that your API key is valid."}));
+    }
+    setLoading(p=>({...p,[key]:false}));
+  }
+
+  // ── AI block component ────────────────────────────────────────────────────────
+  function AIBlock({ sectionKey, prompt, system, title, icon, autoRun }) {
+    const text      = aiSections[sectionKey];
+    const isLoading = loading[sectionKey];
+    const hasRun    = ran[sectionKey];
+    useEffect(()=>{ if(autoRun&&!hasRun) runAI(sectionKey,prompt,system); },[]);
+
+    const trigger = () => {
+      if (!apiKey) { onNeedKey(()=>runAI(sectionKey,prompt,system)); }
+      else { runAI(sectionKey,prompt,system); }
+    };
+
+    return h("div", { style:{background:"white",borderRadius:8,border:`1px solid ${C.border}`,overflow:"hidden",marginBottom:16} },
+      h("div", { style:{background:C.light,padding:"10px 16px",display:"flex",alignItems:"center",gap:10,borderBottom:`1px solid ${C.border}`} },
+        h("span", { style:{fontSize:16} }, icon),
+        h("span", { style:{fontWeight:"bold",fontSize:14,color:C.primary,flex:1} }, title),
+        !isLoading && h("button", { onClick:trigger, style:{background:hasRun?C.primary:C.accent,color:"white",border:"none",borderRadius:4,padding:"5px 14px",cursor:"pointer",fontSize:12,fontWeight:"bold"} },
+          hasRun ? "↻ Re-run" : (apiKey ? "Run AI Analysis" : "🔑 Enter key & run")
+        ),
+        isLoading && h("span", { style:{fontSize:12,color:"#888",fontStyle:"italic"} }, "Analysing with Claude…")
+      ),
+      h("div", { style:{padding:"14px 16px",fontSize:13,lineHeight:1.8,color:"#333",whiteSpace:"pre-wrap"} },
+        isLoading
+          ? h("div", { style:{color:"#aaa",fontStyle:"italic"} }, "⏳ Sending to Claude API…")
+          : text
+            ? text
+            : h("div", { style:{color:"#aaa",fontStyle:"italic"} }, apiKey ? "Click 'Run AI Analysis' to generate insights for this section." : "Click the button above to enter your Anthropic API key and run this analysis.")
+      )
+    );
+  }
+
+  // ── Stat card ────────────────────────────────────────────────────────────────
+  function StatCard({ label, value, sub, color }) {
+    return h("div", { style:{background:"white",borderRadius:8,border:`1px solid ${C.border}`,padding:"16px 20px",flex:"1 1 140px",minWidth:120} },
+      h("div", { style:{fontSize:11,color:"#888",marginBottom:6,textTransform:"uppercase",letterSpacing:"0.06em"} }, label),
+      h("div", { style:{fontSize:26,fontWeight:"bold",color:color||C.primary} }, value),
+      sub && h("div", { style:{fontSize:12,color:"#888",marginTop:4} }, sub)
+    );
+  }
+
+  function ScoreMeter({ score, label, color, age }) {
+    return h("div", { style:{background:"white",borderRadius:8,border:`1px solid ${C.border}`,padding:"16px 20px"} },
+      h("div", { style:{background:C.light,borderRadius:999,height:10,overflow:"hidden",border:`1px solid ${C.border}`,marginBottom:10} },
+        score!==null && h("div", { style:{height:"100%",borderRadius:999,background:`linear-gradient(90deg,#c0392b,#e8a020,#2d8a4e)`,width:`${score}%`,transition:"width 0.4s ease"} })
+      ),
+      h("div", { style:{display:"flex",justifyContent:"space-between",fontSize:11,color:"#aaa",marginBottom:10} },
+        h("span","Very difficult (0)"), h("span","Very easy (100)")
+      ),
+      h("div", { style:{display:"flex",gap:12,alignItems:"center"} },
+        h("span", { style:{fontSize:28,fontWeight:"bold",color} }, score!==null?score:"N/A"),
+        h("div", null,
+          h("div", { style:{fontSize:14,fontWeight:"bold",color} }, label),
+          h("div", { style:{fontSize:12,color:"#888"} }, age)
+        )
+      )
+    );
+  }
+
+  const questionsPrompt = `Questionnaire column names / questions:\n\n${visibleColumns.map((q,i)=>`${i+1}. ${q}`).join("\n")}\n\nTotal questions: ${visibleColumns.length}. Respondents: ${hasResponses?data.length:"not yet uploaded"}.`;
+
+  const sectionHead = title => h("h3", { style:{color:C.primary,fontFamily:"Georgia,serif",fontSize:18,margin:"0 0 14px",borderBottom:`2px solid ${C.accent}`,paddingBottom:8} }, title);
+
+  return h("div", { style:{fontFamily:"Helvetica Neue,sans-serif"} },
+
+    // 1 ── Flesch reading ease
+    h("div",{style:{marginBottom:28}},
+      sectionHead("📖 Flesch Reading Ease"),
+      h("p",{style:{color:"#555",fontSize:13,margin:"0 0 16px",lineHeight:1.7}},"Measures how easy the text is to read (0–100). Higher = easier. Calculated separately for the question wording and for respondents' free-text answers."),
+      h("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:16,marginBottom:4}},
+        h("div",null,
+          h("div",{style:{fontSize:12,color:"#888",marginBottom:8,fontWeight:"bold",textTransform:"uppercase",letterSpacing:"0.05em"}},"Question wording"),
+          h(ScoreMeter,{score:qFlesch,label:qLabel.label,color:qLabel.color,age:qLabel.age})
+        ),
+        h("div",null,
+          h("div",{style:{fontSize:12,color:"#888",marginBottom:8,fontWeight:"bold",textTransform:"uppercase",letterSpacing:"0.05em"}},"Respondents' free-text answers"),
+          respFleschScore!==null
+            ? h(ScoreMeter,{score:respFleschScore,label:rLabel.label,color:rLabel.color,age:rLabel.age})
+            : h("div",{style:{background:"white",borderRadius:8,border:`1px solid ${C.border}`,padding:"24px 20px",color:"#aaa",fontSize:13,fontStyle:"italic",textAlign:"center"}},"Upload responses with free-text answers to see this score")
+        )
+      )
+    ),
+
+    // 2 ── Tone & flow (AI)
+    h("div",{style:{marginBottom:28}},
+      sectionHead("🎭 Tone & Flow Analysis"),
+      h(AIBlock,{
+        sectionKey:"tone", icon:"🎭", title:"Questionnaire tone, structure and flow",
+        prompt:`${questionsPrompt}\n\nAnalyse:\n1. Overall tone (formal/informal/neutral/leading)\n2. Does a clear 'key question' exist and is it prominent?\n3. Logical ordering — do questions flow naturally or jump around?\n4. Whether the questionnaire opens and closes effectively\n5. Any questions that feel out of place\nBe specific, reference question numbers.`,
+        system:"You are a professional questionnaire design consultant specialising in public consultations. Use bullet points (•). Be constructive and specific."
+      })
+    ),
+
+    // 3 ── Line of questioning / omissions (AI)
+    h("div",{style:{marginBottom:28}},
+      sectionHead("🔍 Line of Questioning & Omissions"),
+      h(AIBlock,{
+        sectionKey:"omissions", icon:"🔍", title:"Coverage, gaps and potential bias in the line of questioning",
+        prompt:`${questionsPrompt}\n\nAnalyse:\n1. Does the questionnaire seek to understand impact on different groups?\n2. Are there questions that allow respondents to express open-ended views, or is it mostly closed?\n3. Are there notable gaps — e.g. no questions about alternatives, costs, implementation, or equalities impacts?\n4. Does the framing suggest the designer has already made up their mind?\n5. Is there a balance between positive and negative aspects being explored?\nBe specific, reference question numbers.`,
+        system:"You are an expert in public consultation design and equality impact assessment. Use bullet points (•). Be constructive."
+      })
+    ),
+
+    // 4 ── Estimated completion time
+    h("div",{style:{marginBottom:28}},
+      sectionHead("⏱️ Estimated Completion Time"),
+      h("div",{style:{background:"white",borderRadius:8,border:`1px solid ${C.border}`,padding:"20px 24px"}},
+        h("div",{style:{display:"flex",gap:16,flexWrap:"wrap",marginBottom:16}},
+          h(StatCard,{label:"Estimated total",value:`${totalMins} min`,sub:totalMins<5?"Short questionnaire":totalMins<15?"Moderate questionnaire":"Long questionnaire"}),
+          h(StatCard,{label:"Total questions",value:visibleColumns.length,sub:"visible fields"}),
+          h(StatCard,{label:"Reading time",value:`${Math.ceil(readMins)} min`,sub:`${totalWords} words in questions`}),
+          h(StatCard,{label:"Answer time",value:`${Math.round(answerMins)} min`,sub:"estimated input time"})
+        ),
+        h("div",{style:{fontSize:13,color:"#555",lineHeight:1.7,borderTop:`1px solid ${C.border}`,paddingTop:14}},
+          h("strong",null,"Methodology: "),"Reading time at 200 words/min. Answer time: ~18 sec per closed/quantitative question, ~90 sec per open/qualitative question.",
+          totalMins>20 && h("div",{style:{background:"#fff3cd",border:"1px solid #ffc107",borderRadius:6,padding:"10px 14px",marginTop:12,fontSize:13}},
+            "⚠️ This questionnaire may take over 20 minutes. Completion rates typically drop significantly beyond this threshold. Consider reducing open questions or splitting into sections."
+          )
+        )
+      )
+    ),
+
+    // 5 ── Wording, spelling & bias (AI)
+    h("div",{style:{marginBottom:28}},
+      sectionHead("✏️ Wording, Spelling & Bias"),
+      h(AIBlock,{
+        sectionKey:"wording", icon:"✏️", title:"Spelling, grammar and wording issues",
+        prompt:`${questionsPrompt}\n\nFor each question, check for:\n1. Spelling or grammatical errors\n2. Loaded or emotionally biased language\n3. Two questions in one (double-barrelled questions)\n4. Ambiguous or vague wording\n5. Leading questions that suggest a desired answer\n6. Jargon or technical terms respondents may not understand\n7. Suggested rewording where needed\nList issues by question number. If a question is fine, say so briefly.`,
+        system:"You are a professional editor and survey methodologist. Use bullet points (•). Flag spelling errors explicitly."
+      })
+    ),
+
+    // 6 ── Answer choice design (AI, only if template present)
+    h("div",{style:{marginBottom:28}},
+      sectionHead("📊 Answer Choice Design"),
+      templatePageImages.length>0
+        ? h(AIBlock,{
+            sectionKey:"answerchoices", icon:"📊", title:"Analysis of answer choice options in quantitative questions",
+            prompt:`${questionsPrompt}\n\nA PDF questionnaire template has been uploaded (${templatePageImages.length} page${templatePageImages.length!==1?"s":""}).\n\nBased on the question names and structure:\n1. Which questions appear quantitative/scaled and do they use appropriate scales (e.g. Likert)?\n2. Are Likert scales properly balanced (equal positive/negative options with neutral midpoint)?\n3. Are rating scales consistent (e.g. not mixing 1–5 and 1–10)?\n4. Are there questions that would benefit from a scale but appear binary yes/no?\n5. Any leading answer choices or missing options?\n6. Do any closed questions lack an 'Other' or 'Prefer not to say' option where needed?`,
+            system:"You are an expert in questionnaire design with specialist knowledge of Likert scales and psychometric measurement. Use bullet points (•)."
+          })
+        : h("div",{style:{background:"white",borderRadius:8,border:`1px solid ${C.border}`,padding:"24px 20px",color:"#aaa",fontSize:13,fontStyle:"italic",textAlign:"center"}},"📋 Upload a PDF questionnaire template (via the Template step) to enable answer choice and Likert scale validation.")
+    ),
+
+    // 7 ── Campaign / anomaly detection
+    h("div",{style:{marginBottom:28}},
+      sectionHead("🚨 Campaign & Anomaly Detection"),
+      hasResponses
+        ? h("div",null,
+            anomalies.length===0
+              ? h("div",{style:{background:"#f0fdf4",borderRadius:8,border:"1px solid #86efac",padding:"16px 20px",fontSize:13,color:"#166534",marginBottom:16}},"✅ No obvious identical or consecutive-similar response patterns detected across "+data.length.toLocaleString()+" responses.")
+              : h("div",{style:{marginBottom:16}},
+                  anomalies.map((a,i)=>h("div",{key:i,style:{background:a.level==="high"?"#fdf0ef":"#fff3cd",borderRadius:8,border:`1px solid ${a.level==="high"?"#f5c6c2":"#ffc107"}`,padding:"14px 18px",marginBottom:8,fontSize:13,color:a.level==="high"?"#c0392b":"#856404"}},
+                    (a.level==="high"?"🚨 ":"⚠️ ")+a.msg
+                  ))
+                ),
+            h(AIBlock,{
+              sectionKey:"campaigns", icon:"🚨", title:"AI pattern analysis across response content",
+              prompt:`Survey with ${data.length} responses to ${visibleColumns.length} questions.\n\nFirst 30 responses (first 5 columns shown):\n${data.slice(0,30).map((r,i)=>`Response ${i+1}: ${visibleColumns.slice(0,5).map(c=>String(r[c]||"").slice(0,80)).join(" | ")}`).join("\n")}\n\nIdentify:\n1. Patterns suggesting coordinated or campaign responses\n2. Unusually brief or copy-paste answers\n3. Responses that appear generated or templated\n4. Whether responses appear overwhelmingly one-sided\n5. Any responses worth flagging for closer human review`,
+              system:"You are a data integrity analyst specialising in public consultation responses. Be analytical and objective. Use bullet points (•)."
+            })
+          )
+        : h("div",{style:{background:"white",borderRadius:8,border:`1px solid ${C.border}`,padding:"24px 20px",color:"#aaa",fontSize:13,fontStyle:"italic",textAlign:"center"}},"Upload responses to enable campaign and anomaly detection.")
+    ),
+
+    // 8 ── Completion rates per question
+    h("div",{style:{marginBottom:28}},
+      sectionHead("📈 Question Completion Rates"),
+      hasResponses
+        ? h("div",{style:{background:"white",borderRadius:8,border:`1px solid ${C.border}`,overflow:"hidden"}},
+            h("div",{style:{padding:"12px 16px",background:C.light,borderBottom:`1px solid ${C.border}`,fontSize:12,color:"#888"}},"Sorted lowest completion first. Questions below 80% are highlighted."),
+            [...completionStats].sort((a,b)=>(a.rate||100)-(b.rate||100)).map((s,i)=>
+              h("div",{key:s.col,style:{display:"flex",alignItems:"center",gap:12,padding:"10px 16px",borderBottom:`1px solid ${C.border}`,background:s.rate!==null&&s.rate<80?"#fdf0ef":"white"}},
+                h("div",{style:{fontSize:13,fontWeight:"bold",color:C.primary,minWidth:28,flexShrink:0}},`Q${i+1}`),
+                h("div",{style:{flex:1,fontSize:12,color:"#333",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}},s.col),
+                s.rate!==null&&h("div",{style:{minWidth:170,display:"flex",alignItems:"center",gap:8}},
+                  h("div",{style:{flex:1,background:C.light,borderRadius:999,height:8,overflow:"hidden",border:`1px solid ${C.border}`}},
+                    h("div",{style:{height:"100%",borderRadius:999,background:s.rate>=80?"#2d8a4e":s.rate>=60?"#e8a020":"#c0392b",width:`${s.rate}%`,transition:"width 0.3s"}})
+                  ),
+                  h("span",{style:{fontSize:12,fontWeight:"bold",color:s.rate>=80?"#2d8a4e":s.rate>=60?"#e8a020":"#c0392b",minWidth:38,textAlign:"right"}},`${s.rate}%`)
+                )
+              )
+            )
+          )
+        : h("div",{style:{background:"white",borderRadius:8,border:`1px solid ${C.border}`,padding:"24px 20px",color:"#aaa",fontSize:13,fontStyle:"italic",textAlign:"center"}},"Upload responses to see per-question completion rates.")
+    ),
+
+    // 9 ── Quant vs qual balance
+    h("div",{style:{marginBottom:28}},
+      sectionHead("⚖️ Quantitative vs Qualitative Balance"),
+      h("div",{style:{background:"white",borderRadius:8,border:`1px solid ${C.border}`,padding:"20px 24px"}},
+        !hasResponses&&h("div",{style:{color:"#aaa",fontSize:13,fontStyle:"italic",marginBottom:16}},"Upload responses to classify questions by type. Showing estimate based on column names only."),
+        h("div",{style:{display:"flex",gap:16,flexWrap:"wrap",marginBottom:16}},
+          h(StatCard,{label:"Quantitative / closed",value:quantCount,color:"#1565c0",sub:"scaled, numeric or short-answer"}),
+          h(StatCard,{label:"Qualitative / open",value:qualCount,color:"#6a1b9a",sub:"free-text, long-form"}),
+          unknownCount>0&&h(StatCard,{label:"Unclassified",value:unknownCount,color:"#888",sub:"no response data"})
+        ),
+        visibleColumns.length>0&&h("div",null,
+          h("div",{style:{background:C.light,borderRadius:999,height:16,overflow:"hidden",border:`1px solid ${C.border}`,marginBottom:10,display:"flex"}},
+            quantCount>0&&h("div",{style:{height:"100%",background:"#1565c0",width:`${Math.round(quantCount/visibleColumns.length*100)}%`,transition:"width 0.4s"}}),
+            qualCount>0&&h("div",{style:{height:"100%",background:"#6a1b9a",width:`${Math.round(qualCount/visibleColumns.length*100)}%`,transition:"width 0.4s"}})
+          ),
+          h("div",{style:{display:"flex",gap:20,fontSize:12,marginBottom:12}},
+            h("span",null,h("span",{style:{display:"inline-block",width:10,height:10,background:"#1565c0",borderRadius:2,marginRight:5}}),`Quantitative ${Math.round(quantCount/visibleColumns.length*100)}%`),
+            h("span",null,h("span",{style:{display:"inline-block",width:10,height:10,background:"#6a1b9a",borderRadius:2,marginRight:5}}),`Qualitative ${Math.round(qualCount/visibleColumns.length*100)}%`)
+          ),
+          qualCount/visibleColumns.length>0.6&&h("div",{style:{background:"#f3e5f5",border:"1px solid #ce93d8",borderRadius:6,padding:"10px 14px",fontSize:13}},"💡 Heavily qualitative — rich insight but higher respondent burden and more complex analysis."),
+          quantCount/visibleColumns.length>0.8&&h("div",{style:{background:"#e3f2fd",border:"1px solid #90caf9",borderRadius:6,padding:"10px 14px",fontSize:13}},"💡 Heavily quantitative — consider adding open questions to capture nuance beyond closed responses.")
+        )
+      )
+    ),
+
+    // 10 ── Spelling accuracy in responses
+    h("div",{style:{marginBottom:28}},
+      sectionHead("🔤 Spelling Accuracy in Responses"),
+      hasResponses&&spellingStats.length>0
+        ? h("div",{style:{background:"white",borderRadius:8,border:`1px solid ${C.border}`,overflow:"hidden"}},
+            h("div",{style:{padding:"12px 16px",background:C.light,borderBottom:`1px solid ${C.border}`,fontSize:12,color:"#888"}},"Heuristic estimate based on unusual letter patterns. Indicative only — not a full spell-check."),
+            spellingStats.map(s=>
+              h("div",{key:s.col,style:{display:"flex",alignItems:"center",gap:12,padding:"10px 16px",borderBottom:`1px solid ${C.border}`,background:s.acc<80?"#fdf0ef":"white"}},
+                h("div",{style:{flex:1,fontSize:12,color:"#333",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}},s.col),
+                h("div",{style:{fontSize:11,color:"#888",whiteSpace:"nowrap",marginRight:8}},`${s.samples} responses`),
+                h("div",{style:{minWidth:170,display:"flex",alignItems:"center",gap:8}},
+                  h("div",{style:{flex:1,background:C.light,borderRadius:999,height:8,overflow:"hidden",border:`1px solid ${C.border}`}},
+                    h("div",{style:{height:"100%",borderRadius:999,background:s.acc>=90?"#2d8a4e":s.acc>=75?"#e8a020":"#c0392b",width:`${s.acc}%`,transition:"width 0.3s"}})
+                  ),
+                  h("span",{style:{fontSize:12,fontWeight:"bold",color:s.acc>=90?"#2d8a4e":s.acc>=75?"#e8a020":"#c0392b",minWidth:38,textAlign:"right"}},`~${s.acc}%`)
+                )
+              )
+            )
+          )
+        : h("div",{style:{background:"white",borderRadius:8,border:`1px solid ${C.border}`,padding:"24px 20px",color:"#aaa",fontSize:13,fontStyle:"italic",textAlign:"center"}},hasResponses?"No free-text responses long enough to analyse.":"Upload responses to see spelling accuracy in free-text answers.")
+    ),
+
+    // 11 ── Profanity, PII & safeguarding
+    h("div",{style:{marginBottom:28}},
+      sectionHead("🛡️ Safeguarding, PII & Content Flags"),
+      hasResponses
+        ? flaggedResponses.length===0
+          ? h("div",{style:{background:"#f0fdf4",borderRadius:8,border:"1px solid #86efac",padding:"16px 20px",fontSize:13,color:"#166534"}},"✅ No profanity, apparent PII, or potential safeguarding concerns detected across "+data.length.toLocaleString()+" responses.")
+          : h("div",null,
+              h("div",{style:{background:"#fdf0ef",borderRadius:8,border:"1px solid #f5c6c2",padding:"12px 16px",marginBottom:12,fontSize:13,color:"#c0392b",fontWeight:"bold"}},`⚠️ ${flaggedResponses.length} response${flaggedResponses.length>1?"s":""} flagged for human review.`),
+              flaggedResponses.map(f=>
+                h("div",{key:f.index,style:{background:"white",borderRadius:8,border:`1px solid ${C.border}`,padding:"12px 16px",marginBottom:8,fontSize:13}},
+                  h("div",{style:{fontWeight:"bold",color:C.primary,marginBottom:6}},`Response #${f.index}`),
+                  f.found.safeguarding.length>0&&h("div",{style:{color:"#c0392b",marginBottom:4}},`🚨 Safeguarding concern detected ("${f.found.safeguarding.join('", "')}"). Recommend immediate review by the designated safeguarding lead.`),
+                  f.found.pii.length>0&&h("div",{style:{color:"#e07020",marginBottom:4}},`⚠️ Possible PII detected: ${f.found.pii.join(", ")}. Review and redact before processing or publishing.`),
+                  f.found.profanity.length>0&&h("div",{style:{color:"#856404"}},"🔤 Contains potentially offensive language. Review before sharing or publishing.")
+                )
+              )
+            )
+        : h("div",{style:{background:"white",borderRadius:8,border:`1px solid ${C.border}`,padding:"24px 20px",color:"#aaa",fontSize:13,fontStyle:"italic",textAlign:"center"}},"Upload responses to enable safeguarding and content screening.")
+    )
+  );
+}
+
+// ── Main application ───────────────────────────────────────────────────────────
+function SurveyFormatter() {
+  // Survey state
+  const [data,          setData]          = useState(null);
+  const [columns,       setColumns]       = useState([]);
+  const [piiFields,     setPiiFields]     = useState([]);
+  const [suggestedPii,  setSuggestedPii]  = useState([]);
+  const [step,          setStep]          = useState("upload");
+  const [fileName,      setFileName]      = useState("");
+  const [dragging,      setDragging]      = useState(false);
+  const [error,         setError]         = useState("");
+  const [hideEmpty,     setHideEmpty]     = useState(true);
+
+  // Progress
+  const [loadProgress,  setLoadProgress]  = useState({ active:false, phase:"", percent:0 });
+  const RENDER_CHUNK = 20;
+  const [renderedCount, setRenderedCount] = useState(0);
+  const [exportPct,     setExportPct]     = useState(0);
+  const [filterPending, setFilterPending] = useState(false);
+
+  // Template
+  const [templateDragging,    setTemplateDragging]    = useState(false);
+  const [templateLoading,     setTemplateLoading]     = useState(false);
+  const [templateLoadPhase,   setTemplateLoadPhase]   = useState("");
+  const [templateLoadPct,     setTemplateLoadPct]     = useState(0);
+  const [templatePageImages,  setTemplatePageImages]  = useState([]);
+  const [pdfLines,             setPdfLines]           = useState([]);
+  const [columnMapping,       setColumnMapping]       = useState({});
+  const [viewMode,             setViewMode]           = useState("card");
+
+  // Tab
+  const [mainTab, setMainTab] = useState("responses");
+
+  // API key — session memory only, never persisted
+  const [apiKey,        setApiKey]        = useState("");
+  const [showKeyModal,  setShowKeyModal]  = useState(false);
+  const [pendingAiCb,   setPendingAiCb]   = useState(null);  // callback to run after key is entered
+
+  const PII_KEYWORDS    = ["name","email","address","phone","postcode","dob","birth","mobile","contact"];
+  const visibleColumns  = columns.filter(c=>!piiFields.includes(c));
+  const hasTemplate     = templatePageImages.length>0;
+  const renderPct       = data ? Math.round((renderedCount/data.length)*100) : 0;
+
+  // Handle key modal save
+  const handleKeySave = key => {
+    setApiKey(key);
+    setShowKeyModal(false);
+    if (pendingAiCb) { pendingAiCb(key); setPendingAiCb(null); }
+  };
+
+  // Called by InsightsPage when a section needs a key
+  const handleNeedKey = cb => {
+    setPendingAiCb(()=>cb);
+    setShowKeyModal(true);
+  };
+
+  // PDF.js lazy loader
+  const loadPdfJs = useCallback(() => {
+    if (window.pdfjsLib) return Promise.resolve(true);
+    return new Promise(resolve => {
+      const s = document.createElement("script");
+      s.src = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js";
+      s.onload = () => {
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+          "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+        resolve(true);
+      };
+      s.onerror = () => resolve(false);
+      document.head.appendChild(s);
+    });
+  }, []);
+
+  // Progressive render
+  useEffect(() => { if (step!=="view"||!data) return; setRenderedCount(Math.min(RENDER_CHUNK,data.length)); }, [step,data]);
+  useEffect(() => {
+    if (step!=="view"||!data||renderedCount>=data.length) return;
+    const t = setTimeout(() => setRenderedCount(c=>Math.min(c+RENDER_CHUNK,data.length)), 30);
+    return () => clearTimeout(t);
+  }, [renderedCount,step,data]);
+
+  // File processing
+  const processFile = useCallback(file => {
+    setError(""); if (!file) return;
+    if (!file.name.match(/\.(xlsx|xls|csv)$/i)) { setError("Please upload an Excel (.xlsx, .xls) or CSV file."); return; }
+    setFileName(file.name);
+    const reader = new FileReader();
+    reader.onloadstart = () => setLoadProgress({ active:true, phase:"Reading file…", percent:5 });
+    reader.onprogress  = e => { if(e.lengthComputable) setLoadProgress({ active:true, phase:"Reading file…", percent:(e.loaded/e.total)*50 }); };
+    reader.onload = e => {
+      setLoadProgress({ active:true, phase:"Parsing spreadsheet…", percent:55 });
+      setTimeout(() => {
+        try {
+          const wb = XLSX.read(e.target.result, { type:"array" });
+          const ws = wb.Sheets[wb.SheetNames[0]];
+          setLoadProgress({ active:true, phase:"Converting rows…", percent:70 });
+          setTimeout(() => {
+            const rows = XLSX.utils.sheet_to_json(ws, { defval:"" });
+            if (!rows.length) { setLoadProgress({ active:false, phase:"", percent:0 }); setError("The file appears to be empty."); return; }
+            setLoadProgress({ active:true, phase:`Scanning ${rows.length.toLocaleString()} responses for PII…`, percent:86 });
+            setTimeout(() => {
+              const cols     = Object.keys(rows[0]);
+              const detected = cols.filter(col=>PII_KEYWORDS.some(kw=>col.toLowerCase().includes(kw)));
+              setColumns(cols); setSuggestedPii(detected); setPiiFields(detected); setData(rows);
+              setLoadProgress({ active:true, phase:"Complete!", percent:100 });
+              setTimeout(() => { setLoadProgress({ active:false, phase:"", percent:0 }); setStep("confirm"); }, 350);
+            }, 80);
+          }, 80);
+        } catch(err) { setLoadProgress({ active:false, phase:"", percent:0 }); setError("Could not read the file. Please check it is a valid Excel or CSV file."); }
+      }, 80);
+    };
+    reader.readAsArrayBuffer(file);
+  }, []);
+
+  const togglePii = col => setPiiFields(p=>p.includes(col)?p.filter(c=>c!==col):[...p,col]);
+  const handleHideEmptyToggle = () => { setFilterPending(true); setTimeout(()=>{ setHideEmpty(p=>!p); setFilterPending(false); },0); };
+
+  // PDF template processing
+  const processPdfTemplate = useCallback(async (file, currentVisibleColumns) => {
+    if (!file||!file.name.match(/\.pdf$/i)) return;
+    setTemplateLoading(true); setTemplateLoadPhase("Loading PDF engine…"); setTemplateLoadPct(5);
+    const ok = await loadPdfJs();
+    if (!ok||!window.pdfjsLib) { setTemplateLoading(false); return; }
+    setTemplateLoadPhase("Reading PDF…"); setTemplateLoadPct(15);
+    const buffer = await file.arrayBuffer();
+    const pdf    = await window.pdfjsLib.getDocument({ data:buffer }).promise;
+    const numPages = pdf.numPages; const SCALE = 1.8;
+    const images=[],rawItems=[],pageWidths={},pageHeights={};
+    for (let p=1;p<=numPages;p++) {
+      setTemplateLoadPhase(`Rendering page ${p} of ${numPages}…`); setTemplateLoadPct(15+((p-1)/numPages)*60);
+      const page     = await pdf.getPage(p);
+      const viewport = page.getViewport({ scale:SCALE });
+      const canvas   = document.createElement("canvas");
+      canvas.width=viewport.width; canvas.height=viewport.height;
+      await page.render({ canvasContext:canvas.getContext("2d"), viewport }).promise;
+      images.push({ dataUrl:canvas.toDataURL("image/jpeg",0.88), width:viewport.width, height:viewport.height });
+      pageWidths[p-1]=viewport.width; pageHeights[p-1]=viewport.height;
+      const tc = await page.getTextContent();
+      for (const item of tc.items) {
+        if (!item.str.trim()) continue;
+        const tx = window.pdfjsLib.Util.transform(viewport.transform, item.transform);
+        rawItems.push({ str:item.str, x:tx[4], y:tx[5], w:item.width*SCALE, pageIndex:p-1 });
+      }
+    }
+    setTemplateLoadPhase("Analysing question structure…"); setTemplateLoadPct(80);
+    const lines        = groupIntoLines(rawItems, pageWidths);
+    const enrichedLines = lines.map(l=>({...l, pageHeight:pageHeights[l.pageIndex]||1000}));
+    setPdfLines(enrichedLines); setTemplatePageImages(images);
+    setTemplateLoadPhase("Auto-matching columns to questions…"); setTemplateLoadPct(90);
+    const mapping={}, used=new Set();
+    for (const col of currentVisibleColumns) {
+      let best=null, bestScore=0.25;
+      for (const line of enrichedLines) {
+        if (used.has(line.text)) continue;
+        const score = fuzzyScore(col,line.text);
+        if (score>bestScore) { bestScore=score; best=line; }
+      }
+      if (best) { used.add(best.text); mapping[col]={pageIndex:best.pageIndex,x:best.x,y:best.baseY,lineWidth:best.lineWidth,pageWidth:best.pageWidth,pageHeight:best.pageHeight,lineText:best.text,confidence:bestScore}; }
+    }
+    setColumnMapping(mapping); setTemplateLoadPct(100); setTemplateLoadPhase("Done!");
+    setTimeout(()=>setTemplateLoading(false),300);
+  }, [loadPdfJs]);
+
+  // HTML export
+  const exportAsHTML = () => {
+    if (exportPct>0&&exportPct<100) return;
+    setExportPct(1); const total=data.length;
+    let html=`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Survey Responses</title><style>body{font-family:Georgia,serif;background:#f5f7fa;padding:40px;}.response{border:2px solid ${C.primary};border-radius:6px;margin-bottom:30px;background:${C.light};}.header{background:${C.primary};color:white;padding:10px 16px;font-weight:bold;}.question{border:1px solid ${C.border};margin:12px;border-radius:4px;overflow:hidden;}.q-title{background:${C.primary};color:white;padding:6px 12px;font-size:13px;font-weight:bold;}.q-answer{padding:10px 12px;background:white;font-size:13px;line-height:1.6;}a{color:#1a73e8;}</style></head><body><h1 style="color:${C.primary};font-family:Georgia,serif;">Survey Responses</h1>`;
+    let i=0;
+    const tick = () => {
+      const end=Math.min(i+50,total);
+      for(;i<end;i++) {
+        const row=data[i];
+        html+=`<div class="response"><div class="header">Response #${i+1} — PII Removed</div>`;
+        visibleColumns.forEach(col=>{
+          const value=row[col]; const empty=value===null||value===undefined||String(value).trim()==="";
+          if(hideEmpty&&empty) return;
+          html+=`<div class="question"><div class="q-title">${escapeHTML(col)}</div><div class="q-answer">${empty?"(No response)":linkify(escapeHTML(String(value)))}</div></div>`;
+        });
+        html+=`</div>`;
+      }
+      setExportPct(Math.round((i/total)*97)+1);
+      if (i<total) { setTimeout(tick,0); return; }
+      html+=`</body></html>`;
+      const blob=new Blob([html],{type:"text/html"}); const url=URL.createObjectURL(blob);
+      const a=document.createElement("a"); a.href=url; a.download="survey_responses.html"; a.click(); URL.revokeObjectURL(url);
+      setExportPct(100); setTimeout(()=>setExportPct(0),1200);
+    };
+    setTimeout(tick,0);
+  };
+
+  const handleDrop = e => { e.preventDefault(); setDragging(false); const f=e.dataTransfer.files[0]; if(f) processFile(f); };
+  const btnStyle   = { background:C.accent, color:"white", border:"none", borderRadius:6, padding:"8px 20px", cursor:"pointer", fontWeight:"bold", fontSize:14 };
+
+  // ── Render ─────────────────────────────────────────────────────────────────
+  return h("div", { style:{fontFamily:"Helvetica Neue,sans-serif",minHeight:"100vh",background:"#f5f7fa"} },
+
+    // API key modal
+    showKeyModal && h(ApiKeyModal, {
+      onSave:  handleKeySave,
+      onCancel:()=>{ setShowKeyModal(false); setPendingAiCb(null); }
+    }),
+
+    // ── Header ─────────────────────────────────────────────────────────────────
+    h("div", { className:"no-print", style:{background:C.primary,color:"white",padding:"18px 32px",display:"flex",alignItems:"center",gap:16,boxShadow:"0 2px 12px rgba(0,0,0,0.15)"} },
+      h("div", { style:{width:40,height:40,borderRadius:8,background:C.accent,display:"flex",alignItems:"center",justifyContent:"center",fontSize:22} }, "📋"),
+      h("div", null,
+        h("div", { style:{fontSize:18,fontWeight:"bold"} }, "Survey Response Formatter"),
+        h("div", { style:{fontSize:12,opacity:0.7,marginTop:2} }, "Convert xlsx exports · PII removal · AI-powered insights")
+      ),
+      // API key pill
+      h("button", {
+        className: `key-pill ${apiKey?"set":"unset"}`,
+        onClick: ()=>setShowKeyModal(true),
+        title: apiKey?"API key set — click to change or clear":"No API key set — click to enter key for AI features",
+        style:{marginLeft:16}
+      }, apiKey ? "🔑 API key set" : "🔑 No key set"),
+
+      step==="view" && h("div", { style:{marginLeft:"auto",display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"} },
+        hasTemplate && h("div", { style:{display:"flex",borderRadius:6,overflow:"hidden",border:"1px solid rgba(255,255,255,0.3)"} },
+          [["card","📄 Card"],["template","📋 Template"]].map(([mode,label])=>
+            h("button",{key:mode,onClick:()=>{setViewMode(mode);setMainTab("responses");},style:{padding:"7px 14px",border:"none",cursor:"pointer",fontWeight:"bold",fontSize:12,background:viewMode===mode&&mainTab==="responses"?"rgba(255,255,255,0.22)":"transparent",color:"white",transition:"background 0.15s"}},label)
+          )
+        ),
+        h("button", { onClick:()=>window.print(), style:btnStyle }, "Print / PDF"),
+        h("button", { onClick:exportAsHTML, disabled:exportPct>0&&exportPct<100, style:{...btnStyle,opacity:exportPct>0&&exportPct<100?0.7:1,cursor:exportPct>0&&exportPct<100?"not-allowed":"pointer"} },
+          exportPct>0&&exportPct<100 ? `Exporting… ${exportPct}%` : "Export HTML"
+        )
+      )
+    ),
+
+    // ── Nav tabs ───────────────────────────────────────────────────────────────
+    columns.length>0 && h("div", { className:"no-print", style:{background:C.primary,borderTop:"1px solid rgba(255,255,255,0.12)",display:"flex",paddingLeft:32} },
+      [["responses","📄 Responses"],["insights","💡 Insights"]].map(([tab,label])=>
+        h("button",{key:tab,onClick:()=>setMainTab(tab),style:{padding:"11px 22px",border:"none",borderBottom:mainTab===tab?`3px solid ${C.accent}`:"3px solid transparent",cursor:"pointer",fontWeight:"bold",fontSize:13,background:"transparent",color:mainTab===tab?"white":"rgba(255,255,255,0.55)",transition:"all 0.15s"}},label)
+      )
+    ),
+
+    // ── Page content ───────────────────────────────────────────────────────────
+    h("div", { style:{maxWidth:900,margin:"0 auto",padding:"32px 24px"} },
+
+      // Loading bar
+      loadProgress.active && h(ProgressBar, { phase:loadProgress.phase, percent:loadProgress.percent }),
+
+      // ── INSIGHTS TAB ─────────────────────────────────────────────────────────
+      mainTab==="insights" && columns.length>0 && h(InsightsPage, {
+        columns, data, visibleColumns, piiFields,
+        templatePageImages, columnMapping, pdfLines,
+        apiKey,
+        onNeedKey: handleNeedKey,
+      }),
+
+      // ── RESPONSES TAB ─────────────────────────────────────────────────────────
+
+      // Upload step
+      !loadProgress.active && step==="upload" && mainTab==="responses" && h("div", { style:{background:"white",borderRadius:10,padding:32,border:`1px solid ${C.border}`,boxShadow:"0 2px 8px rgba(0,0,0,0.06)"} },
+        h("h2",{style:{color:C.primary,fontFamily:"Georgia,serif",marginTop:0,fontSize:22}},"Upload Survey Export"),
+        h("p",{style:{color:"#555",fontSize:14,lineHeight:1.7}},"Upload an Excel (.xlsx, .xls) or CSV file exported from your survey platform. PII fields will be automatically detected and can be excluded before viewing."),
+        h("div",{onDragOver:e=>{e.preventDefault();setDragging(true);},onDragLeave:()=>setDragging(false),onDrop:handleDrop,onClick:()=>document.getElementById("sf-file-input").click(),style:{border:`2px dashed ${dragging?C.accent:C.border}`,borderRadius:8,padding:"48px 24px",textAlign:"center",cursor:"pointer",background:dragging?"#fff8f4":C.light,transition:"all 0.2s",marginBottom:16}},
+          h("div",{style:{fontSize:40,marginBottom:12}},"📂"),
+          h("div",{style:{color:C.primary,fontWeight:"bold",fontSize:15,marginBottom:6}},"Drag & drop your file here"),
+          h("div",{style:{color:"#888",fontSize:13}},"or click to browse"),
+          h("div",{style:{color:"#aaa",fontSize:12,marginTop:8}},".xlsx · .xls · .csv")
+        ),
+        h("input",{id:"sf-file-input",type:"file",accept:".xlsx,.xls,.csv",style:{display:"none"},onChange:e=>processFile(e.target.files[0])}),
+        error && h("div",{style:{background:"#fdf0ef",border:"1px solid #f5c6c2",borderRadius:6,padding:"10px 16px",color:"#c0392b",fontSize:13}},"⚠️ "+error)
+      ),
+
+      // Confirm PII step
+      mainTab==="responses" && step==="confirm" && h("div",{style:{background:"white",borderRadius:10,padding:32,border:`1px solid ${C.border}`,boxShadow:"0 2px 8px rgba(0,0,0,0.06)"}},
+        h("h2",{style:{color:C.primary,fontFamily:"Georgia,serif",marginTop:0,fontSize:22}},"Review PII Fields"),
+        h("p",{style:{color:"#555",fontSize:14,lineHeight:1.7}},
+          "File: ",h("strong",null,fileName),` — ${data.length.toLocaleString()} responses, ${columns.length} fields detected.`,h("br"),
+          "Tick columns to ",h("strong",null,"exclude")," as personal/sensitive data. Suggested fields are pre-selected."
+        ),
+        h("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:24}},
+          columns.map(col=>{
+            const isPii=piiFields.includes(col); const suggested=suggestedPii.includes(col);
+            return h("label",{key:col,style:{display:"flex",alignItems:"center",gap:10,padding:"8px 12px",borderRadius:6,border:`1px solid ${isPii?"#f5c6c2":C.border}`,background:isPii?"#fdf0ef":"#fafafa",cursor:"pointer",fontSize:13}},
+              h("input",{type:"checkbox",checked:isPii,onChange:()=>togglePii(col),style:{accentColor:"#c0392b"}}),
+              h("span",{style:{flex:1,wordBreak:"break-word"}},col),
+              suggested&&h("span",{style:{fontSize:10,background:"#fde8e4",color:"#c0392b",borderRadius:3,padding:"1px 5px",flexShrink:0}},"PII")
+            );
+          })
+        ),
+        h("div",{style:{display:"flex",gap:12,alignItems:"center",flexWrap:"wrap"}},
+          h("button",{onClick:()=>setStep("template"),style:{background:C.primary,color:"white",border:"none",borderRadius:6,padding:"10px 24px",cursor:"pointer",fontWeight:"bold",fontSize:14}},"Continue →"),
+          h("button",{onClick:()=>{setStep("upload");setData(null);setColumns([]);setPiiFields([]);setFileName("");},style:{background:"white",color:"#666",border:`1px solid ${C.border}`,borderRadius:6,padding:"10px 18px",cursor:"pointer",fontSize:14}},"← Start over"),
+          h("span",{style:{color:"#888",fontSize:13}},`${visibleColumns.length} fields will be shown · ${piiFields.length} excluded`)
+        )
+      ),
+
+      // Template step
+      mainTab==="responses" && step==="template" && (
+        templateLoading ? h(ProgressBar,{phase:templateLoadPhase,percent:templateLoadPct}) :
+        hasTemplate     ? h(TemplateMappingReview,{visibleColumns,pdfLines,columnMapping,setColumnMapping,templatePageImages,
+            onContinue:()=>{setRenderedCount(0);setStep("view");},
+            onBack:()=>setStep("confirm"),
+            onReset:()=>{setTemplatePageImages([]);setPdfLines([]);setColumnMapping({});}}) :
+        h("div",{style:{background:"white",borderRadius:10,padding:32,border:`1px solid ${C.border}`,boxShadow:"0 2px 8px rgba(0,0,0,0.06)"}},
+          h("div",{style:{display:"inline-block",background:"#e8f4fd",color:"#1565c0",fontSize:11,fontWeight:"bold",padding:"3px 10px",borderRadius:20,marginBottom:16,letterSpacing:"0.05em"}},"OPTIONAL STEP"),
+          h("div",{style:{display:"flex",alignItems:"flex-start",gap:14,marginBottom:20}},
+            h("div",{style:{fontSize:30}},"📄"),
+            h("div",null,
+              h("h2",{style:{color:C.primary,fontFamily:"Georgia,serif",margin:"0 0 8px",fontSize:22}},"Upload Questionnaire Template"),
+              h("p",{style:{color:"#555",fontSize:14,lineHeight:1.7,margin:0}},
+                "Upload the original ",h("strong",null,"blank questionnaire PDF"),
+                " to enable template overlay view and answer choice analysis in Insights."
+              )
+            )
+          ),
+          h("div",{onDragOver:e=>{e.preventDefault();setTemplateDragging(true);},onDragLeave:()=>setTemplateDragging(false),
+            onDrop:e=>{e.preventDefault();setTemplateDragging(false);const f=e.dataTransfer.files[0];if(f)processPdfTemplate(f,visibleColumns);},
+            onClick:()=>document.getElementById("sf-pdf-input").click(),
+            style:{border:`2px dashed ${templateDragging?C.accent:C.border}`,borderRadius:8,padding:"48px 24px",textAlign:"center",cursor:"pointer",background:templateDragging?"#fff8f4":C.light,transition:"all 0.2s",marginBottom:20}},
+            h("div",{style:{fontSize:40,marginBottom:12}},"📋"),
+            h("div",{style:{color:C.primary,fontWeight:"bold",fontSize:15,marginBottom:6}},"Drag & drop your blank questionnaire PDF"),
+            h("div",{style:{color:"#888",fontSize:13}},"or click to browse"),
+            h("div",{style:{color:"#aaa",fontSize:12,marginTop:8}},".pdf")
+          ),
+          h("input",{id:"sf-pdf-input",type:"file",accept:".pdf",style:{display:"none"},onChange:e=>{if(e.target.files[0])processPdfTemplate(e.target.files[0],visibleColumns);}}),
+          h("div",{style:{display:"flex",gap:12,flexWrap:"wrap"}},
+            h("button",{onClick:()=>{setRenderedCount(0);setStep("view");},style:{background:"white",color:"#666",border:`1px solid ${C.border}`,borderRadius:6,padding:"10px 18px",cursor:"pointer",fontSize:14}},"Skip — view without template"),
+            h("button",{onClick:()=>setStep("confirm"),style:{background:"white",color:"#666",border:`1px solid ${C.border}`,borderRadius:6,padding:"10px 18px",cursor:"pointer",fontSize:14}},"← Back")
+          )
+        )
+      ),
+
+      // View step
+      mainTab==="responses" && step==="view" && h("div",null,
+        h("div",{style:{background:"white",borderRadius:10,padding:"14px 20px",border:`1px solid ${C.border}`,marginBottom:16,display:"flex",alignItems:"center",gap:16,flexWrap:"wrap"}},
+          h("div",null,h("span",{style:{fontSize:22,fontWeight:"bold",color:C.primary}},data.length.toLocaleString()),h("span",{style:{color:"#888",fontSize:13,marginLeft:6}},"responses")),
+          h("div",{style:{color:"#ccc"}},"|"),
+          h("div",null,h("span",{style:{fontSize:22,fontWeight:"bold",color:"#2d8a4e"}},visibleColumns.length),h("span",{style:{color:"#888",fontSize:13,marginLeft:6}},"fields retained")),
+          h("div",{style:{color:"#ccc"}},"|"),
+          h("div",null,h("span",{style:{fontSize:22,fontWeight:"bold",color:"#c0392b"}},piiFields.length),h("span",{style:{color:"#888",fontSize:13,marginLeft:6}},"PII removed")),
+          h("label",{style:{marginLeft:16,display:"flex",alignItems:"center",gap:10,fontSize:13,cursor:filterPending?"wait":"pointer",opacity:filterPending?0.6:1,transition:"opacity 0.15s",userSelect:"none"}},
+            h("input",{type:"checkbox",checked:hideEmpty,onChange:handleHideEmptyToggle,disabled:filterPending,style:{accentColor:C.primary,width:20,height:20,cursor:filterPending?"wait":"pointer",flexShrink:0}}),
+            filterPending?h("span",{style:{color:C.accent,fontWeight:"bold"}},"Applying filter…"):"Hide blank responses"
+          ),
+          h("div",{style:{marginLeft:"auto",display:"flex",gap:8}},
+            hasTemplate&&h("button",{onClick:()=>setStep("template"),style:{padding:"7px 14px",borderRadius:6,border:`1px solid ${C.border}`,background:"white",cursor:"pointer",fontSize:13}},"← Edit template"),
+            h("button",{onClick:()=>setStep("confirm"),style:{padding:"7px 14px",borderRadius:6,border:`1px solid ${C.border}`,background:"white",cursor:"pointer",fontSize:13}},"← Edit PII")
+          )
+        ),
+        filterPending && h("div",{style:{background:"white",borderRadius:8,padding:"11px 18px",border:`1px solid ${C.border}`,marginBottom:16,display:"flex",alignItems:"center",gap:14}},
+          h("span",{style:{fontSize:13,color:C.accent,fontWeight:"bold"}},"Applying filter…"),
+          h("div",{style:{flex:1,background:C.light,borderRadius:999,height:8,overflow:"hidden",border:`1px solid ${C.border}`}},
+            h("div",{style:{height:"100%",borderRadius:999,background:`linear-gradient(90deg,${C.primary},${C.accent})`,animation:"sweep 0.8s ease-in-out infinite alternate"}})
+          )
+        ),
+        renderedCount<data.length && h(InlineProgress,{label:`Rendering… ${renderedCount.toLocaleString()} / ${data.length.toLocaleString()}`,percent:renderPct}),
+        exportPct>0&&exportPct<100 && h(InlineProgress,{label:"Building HTML export…",percent:exportPct}),
+        data.slice(0,renderedCount).map((row,i)=>
+          viewMode==="template"&&hasTemplate
+            ? h(TemplateResponseCard,{key:i,row,index:i,visibleColumns,columnMapping,templatePageImages,hideEmpty})
+            : h(ResponseCard,{key:i,row,index:i,visibleColumns,hideEmpty})
+        ),
+        renderedCount<data.length && h("div",{style:{textAlign:"center",padding:"16px 0",color:"#aaa",fontSize:13}},`Loading ${(data.length-renderedCount).toLocaleString()} more responses…`)
+      )
+    )
+  );
+}
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(React.createElement(SurveyFormatter));
+})();
+</script>
+</body>
+</html>
